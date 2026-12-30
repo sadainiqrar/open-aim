@@ -416,7 +416,8 @@ test("idle native engine picks up Collection changes and an old exit cannot clos
       socket.emit("data",'{"type":"hello"}\n');
       return child;
     }},
-    "./custom-skins.js":{current:()=>({env})}
+    "./custom-skins.js":{current:()=>({env})},
+    "./net-ping.cjs":require("../app/net-ping.cjs")
   };
   const module={exports:{}};
   vm.runInNewContext(fs.readFileSync(require.resolve("../app/native-round.js"),"utf8"),{
