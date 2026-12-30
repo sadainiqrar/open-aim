@@ -502,6 +502,10 @@ public:
     struct RopeHint { bool attached = false; bool canDetach = false; };
     [[nodiscard]] std::optional<RopeHint> rope_hint() const;
     [[nodiscard]] std::span<const PelletResult> pellets() const;
+    // net-ping-v1: with simulated ping, what the server confirmed about the player's shots
+    // net_ticks() ago. Empty at ping 0, where pellets() already carries the hits.
+    [[nodiscard]] std::span<const PelletResult> confirmed_pellets() const;
+    [[nodiscard]] int net_ticks() const;
     [[nodiscard]] std::span<const DrillFlash> flashes() const;
     [[nodiscard]] std::span<const DrillFlashThrow> flash_throws() const;
     [[nodiscard]] const DrillBlind& blind() const;

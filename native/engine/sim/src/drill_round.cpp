@@ -1,5 +1,6 @@
 #include "drill_runtime.hpp"
 #include "drill_record.hpp"
+#include "net_delay.hpp"
 #include "weapon_model.hpp"
 #include "av/sim/raze_anim.hpp"
 
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numbers>
 #include <unordered_set>
@@ -163,6 +165,86 @@ struct DrillRound::State {
     std::vector<Bot> actors;
     std::vector<MovementBlocker> blockers;
     std::vector<DrillBot> views;
+    // net-ping-v1: this state is the server. `present()` captures what the player can perceive
+    // after each step; the accessors return the capture from netTicks ago.
+    struct Presented {
+        std::vector<DrillBot> bots;
+        std::vector<DrillSpawn> spawns;
+        std::vector<DrillEnemyShot> enemyShots;
+        std::vector<DrillHit> hits;
+        std::vector<DrillMeleeHit> meleeHits;
+        std::vector<PelletResult> pellets;
+        std::vector<DrillBotSound> sounds;
+        std::vector<DrillFlash> flashes;
+        std::vector<DrillFlashThrow> flashThrows;
+        DrillBlind blind;
+        bool nearsight = false;
+        double health = 0, armor = 0;
+        DrillResult result;
+        std::optional<DrillWaves> waves;
+        std::optional<DrillHoldDot> holdDot;
+        std::optional<DrillIsoDuel> isoDuel;
+        std::optional<DrillRazeIntercept> raze;
+        std::optional<DrillRound::TrackOn> trackOn;
+        DrillRazeFx razeFx;
+        std::vector<Vec3> rockets, satchels;
+        std::vector<std::pair<Vec3, std::int64_t>> booms;
+        std::vector<std::pair<std::size_t, std::size_t>> hidden, hiddenProjectile;
+    };
+    struct PlayerSample { Vec3 eye{}, feet{}; double yaw = 0, pitch = 0; };
+    int netTicks = 0, botTicks = 0;
+    net::History<Presented> presentation;
+    net::History<PlayerSample> playerHistory;
+    DrillResult shownResult;
+    std::vector<PelletResult> localPellets;
+    std::uint64_t localShots = 0;
+
+    // net-ping-v1: the server's round is over but the player has not seen it yet.
+    std::int64_t endAt = -1;
+    bool playerDown = false;
+    DrillResult endResult;
+    bool ending() const { return endAt >= 0; }
+
+    void player_killed()
+    {
+        if (netTicks) playerDown = true;
+        else result.playerDied = result.complete = true;
+    }
+
+    struct Late { std::int64_t at; std::function<void()> run; };
+    std::vector<Late> lateActions;
+
+    // Runs now at ping 0, else when the player learns of it.
+    void when_presented(std::function<void()> action)
+    {
+        if (!netTicks) action();
+        else lateActions.push_back({tick + netTicks, std::move(action)});
+    }
+
+    void run_late_actions()
+    {
+        auto due = std::exchange(lateActions, {});
+        for (auto& entry : due) {
+            if (entry.at <= tick) entry.run();
+            else lateActions.push_back(std::move(entry));
+        }
+    }
+    int bladeRefillsPending = 0;
+    bool isoShieldSpent = false; // Broken on the server, not yet on screen.
+    std::vector<IsoKillTarget> lateIsoKills;
+
+    const Presented& shown() const { return presentation.ago(static_cast<std::size_t>(netTicks)); }
+
+    // The bot as it was on the player's screen, or null when it was not there.
+    const DrillBot* target_view(const Bot& bot) const
+    {
+        if (!netTicks) return &bot.view;
+        const auto& bots = shown().bots;
+        const auto it = std::ranges::find_if(bots, [&](const DrillBot& b) {
+            return b.id == bot.view.id && b.bornTick == bot.view.bornTick && b.alive && b.visible;
+        });
+        return it == bots.end() ? nullptr : &*it;
+    }
     std::vector<DrillSpawn> spawns;
     std::vector<DrillEnemyShot> enemyShots;
     std::vector<HeldShot> heldShots;
@@ -842,6 +924,11 @@ struct DrillRound::State {
         armorAbsorb = armorSettings[1];
         armorPool = armorReserve = armorSettings[2];
         health = tuning.health;
+        netTicks = net::ping_ticks(net::ping_from(drill.doc.rules.extras));
+        botTicks = netTicks ? net::ping_ticks(net::bot_ping_ms) : 0;
+        presentation = net::History<Presented>(static_cast<std::size_t>(netTicks));
+        playerHistory = net::History<PlayerSample>(static_cast<std::size_t>(botTicks));
+        present();
     }
 
     std::uint32_t seed(const DrillOptions& options) const
@@ -1080,6 +1167,16 @@ struct DrillRound::State {
     {
         shapes.resize(actors.size());
         targets.clear();
+        if (netTicks) {
+            for (std::size_t i = 0; i < actors.size(); ++i) {
+                const auto& live = actors[i].view;
+                const auto* seen = target_view(actors[i]);
+                if (!live.alive || !live.visible || !seen || seen->ccDismiss) continue;
+                targets.push_back({live.id, bodies.place(*seen->body, bot_pose(*seen), shapes[i]),
+                                   seen->body->shape == BodyShape::humanoid});
+            }
+            return;
+        }
         for (std::size_t i = 0; i < actors.size(); ++i) {
             const auto& bot = actors[i].view;
             if (!bot.visible || !bot.alive || bot.ccDismiss) {
@@ -1105,6 +1202,7 @@ struct DrillRound::State {
     void killed(Bot& bot)
     {
         bot.view.alive = false;
+        if (ending()) return; // The round was already decided.
         bot.tagType = -1;
         bot.killedTick = tick;
         ++result.kills;
@@ -1129,8 +1227,9 @@ struct DrillRound::State {
         result.killLog.push_back({bot.view.id, killMisses, reactionTicks});
         lastKill = tick;
         if (ability.enabled && ability.agent == AgentId::reyna) {
-            reyna_on_kill(ability, abilityRules, bot.view.id,
-                          bot.view.position + bot.view.offset, tick, abilityEvents);
+            when_presented([this, id = bot.view.id, at = bot.view.position + bot.view.offset] {
+                reyna_on_kill(ability, abilityRules, id, at, tick, abilityEvents);
+            });
         }
     }
 
@@ -1504,7 +1603,8 @@ struct DrillRound::State {
         for (auto& bot : actors) {
             auto& c = bot.flashThrow;
             if (!c.active || c.agent != "reyna" || c.resolved || c.brokenAt >= 0) continue;
-            if (now < c.detonateAt || now >= c.endAt) continue;
+            const double seenAt = now - netTicks * tick_seconds;
+            if (seenAt < c.detonateAt || seenAt >= c.endAt) continue;
             const HitShape shape{HitShapeKind::sphere, HitZone::body, c.boom, {1, 0, 0, 0}, radius};
             const auto t = ray_hit_shape(pellet.origin, pellet.direction, shape);
             if (!t || *t >= pellet.range || *t >= bestT) continue;
@@ -1549,7 +1649,9 @@ struct DrillRound::State {
             Bot* best = nullptr;
             double bestK = 0, bestX = 0, bestZ = 0, bestY = 0;
             for (auto& bot : actors) {
-                const auto& v = bot.view;
+                const auto* seen = target_view(bot);
+                if (!seen || !bot.view.alive) continue;
+                const auto& v = *seen;
                 if (!v.alive || !v.visible || v.ccDismiss || !v.body
                     || v.body->shape != BodyShape::humanoid) {
                     continue;
@@ -1622,6 +1724,11 @@ struct DrillRound::State {
     // port: app/site/next/js/CnrSARj_.js (beautified 2653-2678) @f74986c
     void player_shot(const WeaponShot& shot)
     {
+        ++localShots;
+        if (ending() || playerDown) {
+            resolved = resolve_weapon_shot(projectiles, weapons, *weapon, shot, {});
+            return;
+        }
         ++result.shots;
         result.shootingErrors.push_back(DrillResult::ErrorSample::from_shot(
             static_cast<std::uint64_t>(tick), shot));
@@ -1679,7 +1786,11 @@ struct DrillRound::State {
                 bot->view.health -= dealt;
                 if (bot->view.health <= 0) {
                     killed(*bot);
-                    refill_weapon_on_kill(gun, *weapon, shot);
+                    bladeRefillsPending += netTicks > 0;
+                    when_presented([this, shot, held = weapon] {
+                        bladeRefillsPending -= netTicks > 0;
+                        if (weapon == held) refill_weapon_on_kill(gun, *weapon, shot);
+                    });
                 } else if (bot->actor->hitSlow.value_or(false)) {
                     const int type = hit.wallMultiplier < 1 ? 2
                         : shot.pelletCount > 1 && hit.distance > tuning.tagFarMeters ? 1 : 0;
@@ -1735,11 +1846,22 @@ struct DrillRound::State {
     // Armor first, then health; returns the damage dealt.
     double take_damage(double raw)
     {
+        if (ending() || playerDown) {
+            return 0.0;
+        }
         if (ability.enabled && ability.agent == AgentId::reyna && reyna_protected(ability, tick)) {
             return 0.0;
         }
-        if (ability.enabled && ability.agent == AgentId::iso && iso_absorb(ability, tick, raw)) {
-            abilityEvents.push_back({AbilityEventType::end, AbilitySlot::e, 0, "isoShieldBreak"});
+        if (ability.enabled && ability.agent == AgentId::iso && ability.isoShield && raw > 0
+            && !isoShieldSpent) {
+            isoShieldSpent = netTicks > 0;
+            when_presented([this, raw] {
+                isoShieldSpent = false;
+                if (iso_absorb(ability, tick, raw)) {
+                    abilityEvents.push_back(
+                        {AbilityEventType::end, AbilitySlot::e, 0, "isoShieldBreak"});
+                }
+            });
             return 0.0;
         }
         const double absorbed = std::min(armor, raw * armorAbsorb);
@@ -1765,7 +1887,7 @@ struct DrillRound::State {
         }
         enemyShots.push_back(std::move(shot));
         if (health <= 0 && drill.doc.rules.playerDeath == "endRound") {
-            result.playerDied = result.complete = true;
+            player_killed();
         }
     }
 
@@ -1813,11 +1935,12 @@ struct DrillRound::State {
         heldShots = std::move(waiting);
     }
 
-    void apply_enemy_shots(Vec3 eye)
+    void apply_enemy_shots(Vec3 eye, Vec3 feet)
     {
         apply_held_shots();
         const auto lethalGrace = drill.doc.rules.extras.value("lethalGrace", nlohmann::json(true));
-        const bool lethalGraceOn = !(lethalGrace.is_boolean() && !lethalGrace.get<bool>());
+        const bool lethalGraceOn = !netTicks // net-ping-v1: no forgiving rules with ping.
+            && !(lethalGrace.is_boolean() && !lethalGrace.get<bool>());
         for (auto& bot : actors) {
             if (!bot.pendingShot) {
                 continue;
@@ -1862,7 +1985,7 @@ struct DrillRound::State {
                     const auto& combat = rules.at("combat");
                     const double ratio = combat.at(
                         shot.zone == HitZone::body ? "bodyAimHeight" : "legAimHeight");
-                    target.y = player.position.y + (eye.y - player.position.y) * ratio;
+                    target.y = feet.y + (eye.y - feet.y) * ratio;
                 }
                 const auto origin = bot.view.position + bot.view.offset + Vec3{0, tuning.eyeStand, 0};
                 const auto delta = target - origin;
@@ -1905,8 +2028,11 @@ struct DrillRound::State {
                         && shot.trace->first->wallMultiplier < 1;
                     const int type = wall ? 2
                         : botWeapon.model->pellets > 1 && shot.distance > tuning.tagFarMeters ? 1 : 0;
-                    movement.hit_slow(player, type, ropeIndex >= 0 ? 4u : !player.grounded ? 2u
-                        : moveCrouch ? 3u : moveWalk ? 0u : 1u);
+                    const unsigned stance = ropeIndex >= 0 ? 4u : !player.grounded ? 2u
+                        : moveCrouch ? 3u : moveWalk ? 0u : 1u;
+                    when_presented([this, type, stance] {
+                        movement.hit_slow(player, type, stance);
+                    });
                 }
             }
             record_enemy_shot(std::move(shot));
@@ -2545,7 +2671,7 @@ struct DrillRound::State {
                 if (isoDuel.botShield) bot.view.isoShield = true;
                 // back to the spawn for every duel after the first (the wave refills health)
                 if (tick > 2) {
-                    respawn_player();
+                    when_presented([this] { respawn_player(); });
                 }
             }
         }
@@ -2592,7 +2718,7 @@ struct DrillRound::State {
             if (dealt > 0.0) {
                 result.damageTaken += dealt;
                 if (health <= 0.0 && drill.doc.rules.playerDeath == "endRound") {
-                    result.playerDied = result.complete = true;
+                    player_killed();
                 }
             }
         };
@@ -3037,6 +3163,7 @@ struct DrillRound::State {
 
     void record_tick(const Frame&, Vec3 eye, bool shot)
     {
+        if (ending()) return;
         if (!recorder.head) {
             recorder.trackingDrill = tracking;
             recorder.pawn = &collision; recorder.sight = &projectiles; recorder.player = &player; recorder.gun = &gun; recorder.enemyShots = &enemyShots;
@@ -3057,7 +3184,7 @@ struct DrillRound::State {
             recorder.sightClear = [this](Vec3 from, Vec3 to) { return projectiles.sight_clear(from, to); };
         }
         recorder.observe(record_input(eye, shot));
-        if (result.playerDied && !recorder.out.killerId) {
+        if ((result.playerDied || playerDown) && !recorder.out.killerId) {
             for (const auto& s : enemyShots) {
                 if (s.damage > 0 && s.healthAfter <= 0) recorder.out.killerId = s.id;
             }
@@ -3330,6 +3457,219 @@ struct DrillRound::State {
         return true;
     }
 
+    std::optional<DrillWaves> wave_state() const
+    {
+        if (!waves || waves->plans.empty()) return std::nullopt;
+        const auto& w = *waves;
+        const auto size = static_cast<int>(w.plans.size());
+        const bool nextSequence = !w.live && !w.over && w.config.value("order", std::string{}) == "sequence";
+        const int index = nextSequence ? (w.index + 1) % size : std::max(0, w.index);
+        const auto& p = w.plans[index];
+        DrillWaves result;
+        result.phase = w.over ? DrillWaves::Phase::done : w.live ? DrillWaves::Phase::live : DrillWaves::Phase::gap;
+        result.next = w.live || w.over ? 0 : std::max(0.0, std::round((w.nextAt - this->result.time) * 10) / 10);
+        result.wave = p.value("w", 1); result.waves = w.config.value("total", 1);
+        result.group = p.value("g", 1); result.groups = p.value("gs", 1);
+        result.play = p.value("pl", 1); result.plays = p.value("pls", 1);
+        result.round = std::max(0, w.started - 1) / size + 1;
+        result.first = w.started == 0;
+        return result;
+    }
+
+    std::optional<DrillHoldDot> hold_dot() const
+    {
+        if (razeIntercept && razeIntercept->active) {
+            const auto& s = *razeIntercept;
+            const bool free = (s.holdState == 2);
+            const std::int64_t since = s.freeTick >= 0 ? tick - s.freeTick : 0;
+            const bool visible = !free || since <= 96;
+            return DrillHoldDot{{0.0, 3.0, -23.2}, 1.5, !free, free, visible};
+        }
+        if (!holdDot) return std::nullopt;
+        const auto& s = *holdDot;
+        const bool free = !s.wait || s.phase == HoldDotState::Phase::lead;
+        const std::int64_t since = s.freeTick ? tick - *s.freeTick : 0;
+        const bool visible = !free
+            || (s.green == HoldDotState::Green::always ? true
+                : s.green == HoldDotState::Green::bot ? (!s.seenTick && since <= 1280)
+                : (since <= 96));
+        return DrillHoldDot{s.pos, s.deg, s.wait, free, visible};
+    }
+
+    std::optional<DrillRazeIntercept> raze_intercept() const
+    {
+        if (!razeIntercept || razeIntercept->attempt == 0) return std::nullopt;
+        const auto& s = *razeIntercept;
+        using Hold = DrillRazeIntercept::Hold;
+        DrillRazeIntercept out;
+        out.hold = s.holdState == 1 ? Hold::hold : s.holdState == 2 ? Hold::free
+                 : s.holdState == 3 ? Hold::left : Hold::wait;
+        out.t = s.now;
+        out.launchT = s.launchT;
+        out.fired = s.fired;
+        out.killed = s.killTick >= 0;
+        out.winAir = s.winAir;
+        out.result = s.result;
+        out.attempt = s.attempt;
+        out.wins = s.wins;
+        out.tries = s.tries;
+        out.streak = s.streak;
+        out.best = s.best;
+        return out;
+    }
+
+    std::vector<Vec3> copycat_rockets() const
+    {
+        std::vector<Vec3> out;
+        for (const auto& [id, cc] : copycats) {
+            if (cc.rocketActive) out.push_back(cc.rocketPos);
+        }
+        if (razeIntercept && razeIntercept->rocketActive) {
+            out.push_back(razeIntercept->rocketPos);
+        }
+        return out;
+    }
+
+    std::vector<std::pair<Vec3, std::int64_t>> copycat_booms() const
+    {
+        std::vector<std::pair<Vec3, std::int64_t>> out;
+        for (const auto& [id, cc] : copycats) {
+            if (cc.boomPos && cc.boomTick >= 0) out.emplace_back(*cc.boomPos, cc.boomTick);
+        }
+        if (razeIntercept && razeIntercept->boomPos && razeIntercept->boomTick >= 0) {
+            out.emplace_back(*razeIntercept->boomPos, razeIntercept->boomTick);
+        }
+        return out;
+    }
+
+    std::vector<Vec3> intercept_satchels() const
+    {
+        std::vector<Vec3> out;
+        if (razeIntercept) {
+            for (const auto& p : razeIntercept->packs) {
+                if (p.thrown && !p.done) out.push_back(p.pos);
+            }
+        }
+        return out;
+    }
+
+    std::optional<DrillIsoDuel> iso_duel() const
+    {
+        if (!isoDuel.enabled) return std::nullopt;
+        const auto& d = isoDuel;
+        return DrillIsoDuel{iso_duel_elapsed(), d.dropAt, d.timeout, d.result, d.resultAt, d.duels};
+    }
+
+    std::vector<std::pair<std::size_t, std::size_t>> hidden_block_ranges() const
+    {
+        std::vector<std::pair<std::size_t, std::size_t>> out;
+        for (const auto& r : dropCollisionRanges) {
+            if (!r.active) out.emplace_back(r.first, r.end);
+        }
+        return out;
+    }
+
+    std::vector<std::pair<std::size_t, std::size_t>> hidden_projectile_block_ranges() const
+    {
+        std::vector<std::pair<std::size_t, std::size_t>> out;
+        for (const auto& r : dropProjectileRanges) {
+            if (!r.active) out.emplace_back(r.first, r.end);
+        }
+        return out;
+    }
+
+    DrillRazeFx raze_intercept_fx() const
+    {
+        DrillRazeFx out;
+        if (razeIntercept && razeIntercept->active) {
+            const auto& s = *razeIntercept;
+            out.actorId = s.actorId;
+            out.attempt = s.attempt;
+            for (std::size_t i = 0; i < s.packs.size(); ++i) {
+                const auto& p = s.packs[i];
+                if (p.thrown && !p.done) {
+                    out.satchels.push_back({p.pos, static_cast<std::uint32_t>(i), s.now >= p.stickT + 1.5, s.now >= p.stickT});
+                }
+            }
+            // raze-satchel-fx-v1 (raze-intercept-display.mjs: vfx.satchelBoom; armed = boomT-stickT >= 1.5).
+            for (const auto& p : s.packs) {
+                if (p.done && p.boomTick >= 0) {
+                    out.satchelBooms.push_back({p.to, p.boomTick, p.boomT - p.stickT >= 1.5});
+                }
+            }
+            if (s.rocketActive) {
+                out.rocket = DrillRazeFx::Rocket{s.rocketPos, s.rocketDir, s.rocketBorn};
+            }
+            if (s.boomPos && s.boomTick >= 0) {
+                out.rocketBoom = DrillRazeFx::Boom{*s.boomPos, s.boomTick, false};
+            }
+        }
+        return out;
+    }
+
+    void present()
+    {
+        if (!netTicks) return;
+        const double late = netTicks * tick_seconds;
+        Presented p;
+        p.bots = views;
+        p.spawns = spawns;
+        p.enemyShots = enemyShots;
+        p.hits = hits;
+        p.meleeHits = meleeHits;
+        p.pellets = resolved.pellets;
+        p.sounds = botSounds;
+        p.flashes = flashes;
+        p.flashThrows = flashThrows;
+        // Absolute times move with the delay, so ages match what the player sees.
+        for (auto& f : p.flashThrows) {
+            f.thrownAt += late;
+            f.detonateAt += late;
+            f.teleAt += late;
+            f.endAt += late;
+            if (f.brokenAt >= 0) f.brokenAt += late;
+        }
+        p.blind = blind;
+        if (p.blind.until >= 0) {
+            p.blind.from += late;
+            p.blind.until += late;
+        }
+        p.nearsight = nearsight;
+        p.health = health;
+        p.armor = armor;
+        p.result = result;
+        p.waves = wave_state();
+        p.holdDot = hold_dot();
+        p.isoDuel = iso_duel();
+        p.raze = raze_intercept();
+        p.trackOn = trackOn;
+        p.razeFx = raze_intercept_fx();
+        for (auto& boom : p.razeFx.satchelBooms) boom.tick += netTicks;
+        if (p.razeFx.rocket) p.razeFx.rocket->born += netTicks;
+        if (p.razeFx.rocketBoom) p.razeFx.rocketBoom->tick += netTicks;
+        p.rockets = copycat_rockets();
+        p.satchels = intercept_satchels();
+        p.booms = copycat_booms();
+        for (auto& [position, at] : p.booms) at += netTicks;
+        p.hidden = hidden_block_ranges();
+        p.hiddenProjectile = hidden_projectile_block_ranges();
+        presentation.push(std::move(p));
+
+        // Clock, shots and falls are the player's own; the rest of the score is news.
+        shownResult = shown().result;
+        shownResult.time = result.time;
+        shownResult.shots = localShots;
+        shownResult.shootingErrors = result.shootingErrors;
+        shownResult.fell = result.fell;
+        shownResult.complete = false;
+        // Impacts stay, but not whom they hit.
+        localPellets = resolved.pellets;
+        for (auto& pellet : localPellets) {
+            if (pellet.first) { pellet.first->actor.reset(); pellet.first->zone.reset(); }
+            for (auto& hit : pellet.additional) { hit.actor.reset(); hit.zone.reset(); }
+        }
+    }
+
     void step(const DrillInput& input)
     {
         if (result.complete) {
@@ -3349,6 +3689,7 @@ struct DrillRound::State {
         abilityEvents.insert(abilityEvents.end(), pendingAbilityEvents.begin(),
                              pendingAbilityEvents.end());
         pendingAbilityEvents.clear();
+        run_late_actions();
         if (input.weaponSelect) {
             end_ability_weapon();
         }
@@ -3501,12 +3842,15 @@ struct DrillRound::State {
             const Vec3 preEye = movement.interpolate(player, player, 1).eye;
             cypherBots.clear();
             for (const auto& bot : actors) {
-                if (!bot.view.alive || !bot.view.visible || bot.view.ccDismiss) continue;
-                const double rawH = bot.view.body ? bot.view.body->bodyHeight.value_or(0.0) : 0.0;
-                const double rawR = bot.view.body ? bot.view.body->radius.value_or(0.0) : 0.0;
-                const double h = (rawH > 0.2 ? rawH : 1.8) * bot.view.scale;
-                const double r = (rawR > 0.05 ? rawR : 0.42) * bot.view.scale;
-                cypherBots.push_back({bot.view.id, bot.view.position + bot.view.offset, h, r});
+                const auto* seen = target_view(bot);
+                if (!seen || !bot.view.alive) continue;
+                const auto& v = *seen;
+                if (!v.alive || !v.visible || v.ccDismiss) continue;
+                const double rawH = v.body ? v.body->bodyHeight.value_or(0.0) : 0.0;
+                const double rawR = v.body ? v.body->radius.value_or(0.0) : 0.0;
+                const double h = (rawH > 0.2 ? rawH : 1.8) * v.scale;
+                const double r = (rawR > 0.05 ? rawR : 0.42) * v.scale;
+                cypherBots.push_back({v.id, v.position + v.offset, h, r});
             }
             step_cypher(ability, abilityRules, tick, actions.cPressed, actions.qPressed, actions.ePressed,
                         fireForCypher, usePressed, actions.weaponKeyPressed, preEye, move.view,
@@ -3578,7 +3922,9 @@ struct DrillRound::State {
         // port: CnrSARj_.js:47 (bot-collision-v1) @91eb5be.
         blockers.clear();
         for (const auto& actor : actors) {
-            const auto& bot = actor.view;
+            const auto* seen = target_view(actor);
+            if (!seen || !actor.view.alive) continue;
+            const auto& bot = *seen;
             if (bot.alive && bot.visible && bot.body && bot.body->shape == BodyShape::humanoid) {
                 blockers.push_back({bot.position + bot.offset, bot.scale});
             }
@@ -3664,6 +4010,7 @@ struct DrillRound::State {
         frame.faceAlways = noGun();
         frame.playerPitch = player.view.pitch;
         frame.bodies = &bodies;
+        playerHistory.push({eye, player.position, player.view.yaw, player.view.pitch});
 
         spawns.clear();
         enemyShots.clear();
@@ -3742,8 +4089,14 @@ struct DrillRound::State {
         }
         frame.actors = actors;
         if (input.fire || input.alternate) snapshot_presented();
+        // net-ping-v1: bots see the player late too. The same as `frame` at ping 0.
+        const auto& seenPlayer = playerHistory.ago(static_cast<std::size_t>(botTicks));
+        Frame botFrame = frame;
+        botFrame.eye = seenPlayer.eye;
+        botFrame.playerYaw = seenPlayer.yaw;
+        botFrame.playerPitch = seenPlayer.pitch;
         for (auto& bot : actors) {
-            update_bot(bot, frame);
+            update_bot(bot, botFrame);
         }
         step_copycats(frame);
         step_raze_intercept(eye);
@@ -3899,14 +4252,16 @@ struct DrillRound::State {
         }
         const int tickKills = static_cast<int>(result.kills - killsBefore);
         if (tickKills > 0) {
-            ability_on_kill(ability, abilityRules, tickKills, abilityEvents);
-            if (ability.bladestormActive && shot && !shot->knifeBurst) {
-                abilityEvents.push_back({AbilityEventType::refill, AbilitySlot::x,
-                                         ability.blades, "kill"});
-            }
+            when_presented([this, tickKills, knife = shot && !shot->knifeBurst] {
+                ability_on_kill(ability, abilityRules, tickKills, abilityEvents);
+                if (ability.bladestormActive && knife) {
+                    abilityEvents.push_back({AbilityEventType::refill, AbilitySlot::x,
+                                             ability.blades, "kill"});
+                }
+            });
         } else if (ability.bladestormActive && !abilityRules.jett.unlimited) {
             ability.blades = gun.magazine;
-            if (ability.blades <= 0) {
+            if (ability.blades <= 0 && !bladeRefillsPending) {
                 end_ability_weapon();
             }
         }
@@ -3928,11 +4283,13 @@ struct DrillRound::State {
                 }
                 isoShots.push_back(r);
             }
-            std::vector<IsoKillTarget> isoKills;
+            std::vector<IsoKillTarget> isoKills = std::exchange(lateIsoKills, {});
             for (const auto kid : this->tickKills) {
                 if (const auto it = std::ranges::find_if(actors, [&](const Bot& b) { return b.view.id == kid; });
                     it != actors.end()) {
-                    isoKills.push_back({kid, it->view.position + it->view.offset});
+                    const IsoKillTarget kill{kid, it->view.position + it->view.offset};
+                    if (netTicks) when_presented([this, kill] { lateIsoKills.push_back(kill); });
+                    else isoKills.push_back(kill);
                 }
             }
             const auto orbOnly = iso_after_tick(
@@ -3949,11 +4306,12 @@ struct DrillRound::State {
                 abilityEvents);
             if (!orbOnly.empty()) {
                 if (result.shots > 0) --result.shots;
+                if (localShots > 0) --localShots;
                 if (misses > 0) --misses;
             }
         }
         melee_step(eye);
-        apply_enemy_shots(eye);
+        apply_enemy_shots(seenPlayer.eye, seenPlayer.feet);
         flush_kill_refills(static_cast<int>(result.kills - killsBefore));
 
         views.clear();
@@ -3974,8 +4332,18 @@ struct DrillRound::State {
                 || targets_exhausted(actors, spawners, dispatchers, true)))
             : targets_exhausted(actors, spawners, dispatchers);
         if (timerPaused) pausedSeconds += tick_seconds; // pause-timer-native-v1
-        result.complete |= frame.elapsed - pausedSeconds >= scene.duration || cleared;
-        if (result.complete) {
+        const bool timeUp = frame.elapsed - pausedSeconds >= scene.duration;
+        const bool wasEnding = ending();
+        if (!wasEnding) {
+            if (netTicks && !result.complete && !timeUp && (cleared || playerDown)) {
+                endAt = tick + netTicks;
+                result.playerDied = playerDown;
+            } else {
+                result.playerDied |= playerDown;
+                result.complete |= timeUp || cleared || playerDown;
+            }
+        }
+        if (!wasEnding && (result.complete || ending())) {
             result.endReason = cleared ? "cleared" : result.playerDied ? "died" : "time";
             if (drill.doc.rules.moment) {
                 result.stars = moment_stars(drill.doc.rules.moment->parSeconds, result);
@@ -4001,8 +4369,12 @@ struct DrillRound::State {
                 0.0, killScore + std::round(reactionScore) - expired * expiredPenalty);
         }
         studio_record(move, input.fire); // studio-take-native-v1
-        if (result.complete) {
+        if (!wasEnding && (result.complete || ending())) {
             recorder.finish(record_input(eye, shot.has_value()));
+            endResult = result;
+        } else if (wasEnding) {
+            result = endResult;
+            result.complete = tick >= endAt;
         }
         abilityView = ability_view(ability, abilityRules, tick);
         abilityView.fireBlocked |= tick < ability.cloudburst.blockUntil;
@@ -4010,6 +4382,7 @@ struct DrillRound::State {
                                                        : std::string_view{};
         abilityView.chamberWeapon = ability.chamberActive ? abilityView.abilityWeapon
                                                           : std::string_view{};
+        present();
     }
 };
 
@@ -4038,153 +4411,24 @@ MovementPose DrillRound::pose() const
 {
     return state_->movement.interpolate(state_->player, state_->player, 1);
 }
-const DrillResult& DrillRound::result() const { return state_->result; }
 void DrillRound::set_timer_paused(bool on) { state_->timerPaused = on; }
 bool DrillRound::timer_paused() const { return state_->timerPaused; }
 double DrillRound::paused_seconds() const { return state_->pausedSeconds; }
 const DrillRecord& DrillRound::record() const { return state_->recorder.out; }
-std::optional<DrillWaves> DrillRound::wave_state() const
-{
-    if (!state_->waves || state_->waves->plans.empty()) return std::nullopt;
-    const auto& w = *state_->waves;
-    const auto size = static_cast<int>(w.plans.size());
-    const bool nextSequence = !w.live && !w.over && w.config.value("order", std::string{}) == "sequence";
-    const int index = nextSequence ? (w.index + 1) % size : std::max(0, w.index);
-    const auto& p = w.plans[index];
-    DrillWaves result;
-    result.phase = w.over ? DrillWaves::Phase::done : w.live ? DrillWaves::Phase::live : DrillWaves::Phase::gap;
-    result.next = w.live || w.over ? 0 : std::max(0.0, std::round((w.nextAt - state_->result.time) * 10) / 10);
-    result.wave = p.value("w", 1); result.waves = w.config.value("total", 1);
-    result.group = p.value("g", 1); result.groups = p.value("gs", 1);
-    result.play = p.value("pl", 1); result.plays = p.value("pls", 1);
-    result.round = std::max(0, w.started - 1) / size + 1;
-    result.first = w.started == 0;
-    return result;
-}
-std::optional<DrillHoldDot> DrillRound::hold_dot() const
-{
-    if (state_->razeIntercept && state_->razeIntercept->active) {
-        const auto& s = *state_->razeIntercept;
-        const bool free = (s.holdState == 2);
-        const std::int64_t since = s.freeTick >= 0 ? state_->tick - s.freeTick : 0;
-        const bool visible = !free || since <= 96;
-        return DrillHoldDot{{0.0, 3.0, -23.2}, 1.5, !free, free, visible};
-    }
-    if (!state_->holdDot) return std::nullopt;
-    const auto& s = *state_->holdDot;
-    const bool free = !s.wait || s.phase == State::HoldDotState::Phase::lead;
-    const std::int64_t since = s.freeTick ? state_->tick - *s.freeTick : 0;
-    const bool visible = !free
-        || (s.green == State::HoldDotState::Green::always ? true
-            : s.green == State::HoldDotState::Green::bot ? (!s.seenTick && since <= 1280)
-            : (since <= 96));
-    return DrillHoldDot{s.pos, s.deg, s.wait, free, visible};
-}
-std::optional<DrillRazeIntercept> DrillRound::raze_intercept() const
-{
-    if (!state_->razeIntercept || state_->razeIntercept->attempt == 0) return std::nullopt;
-    const auto& s = *state_->razeIntercept;
-    using Hold = DrillRazeIntercept::Hold;
-    DrillRazeIntercept out;
-    out.hold = s.holdState == 1 ? Hold::hold : s.holdState == 2 ? Hold::free
-             : s.holdState == 3 ? Hold::left : Hold::wait;
-    out.t = s.now;
-    out.launchT = s.launchT;
-    out.fired = s.fired;
-    out.killed = s.killTick >= 0;
-    out.winAir = s.winAir;
-    out.result = s.result;
-    out.attempt = s.attempt;
-    out.wins = s.wins;
-    out.tries = s.tries;
-    out.streak = s.streak;
-    out.best = s.best;
-    return out;
-}
-std::vector<Vec3> DrillRound::copycat_rockets() const
-{
-    std::vector<Vec3> out;
-    for (const auto& [id, cc] : state_->copycats) {
-        if (cc.rocketActive) out.push_back(cc.rocketPos);
-    }
-    if (state_->razeIntercept && state_->razeIntercept->rocketActive) {
-        out.push_back(state_->razeIntercept->rocketPos);
-    }
-    return out;
-}
-std::vector<std::pair<Vec3, std::int64_t>> DrillRound::copycat_booms() const
-{
-    std::vector<std::pair<Vec3, std::int64_t>> out;
-    for (const auto& [id, cc] : state_->copycats) {
-        if (cc.boomPos && cc.boomTick >= 0) out.emplace_back(*cc.boomPos, cc.boomTick);
-    }
-    if (state_->razeIntercept && state_->razeIntercept->boomPos && state_->razeIntercept->boomTick >= 0) {
-        out.emplace_back(*state_->razeIntercept->boomPos, state_->razeIntercept->boomTick);
-    }
-    return out;
-}
-std::vector<Vec3> DrillRound::intercept_satchels() const
-{
-    std::vector<Vec3> out;
-    if (state_->razeIntercept) {
-        for (const auto& p : state_->razeIntercept->packs) {
-            if (p.thrown && !p.done) out.push_back(p.pos);
-        }
-    }
-    return out;
-}
 bool DrillRound::track_enemy_outline() const
 {
     return state_->drill.doc.rules.extras.value("trackEnemyOutline", false);
 }
-std::optional<DrillIsoDuel> DrillRound::iso_duel() const
-{
-    if (!state_->isoDuel.enabled) return std::nullopt;
-    const auto& d = state_->isoDuel;
-    return DrillIsoDuel{state_->iso_duel_elapsed(), d.dropAt, d.timeout, d.result, d.resultAt, d.duels};
-}
 std::optional<nlohmann::json> DrillRound::take_drain() { return state_->take_drain(); }
-std::optional<DrillRound::TrackOn> DrillRound::track_on() const { return state_->trackOn; }
 
 bool DrillRound::has_drop_blocks() const
 {
     return !state_->dropCollisionRanges.empty() || !state_->dropProjectileRanges.empty();
 }
-std::vector<std::pair<std::size_t, std::size_t>> DrillRound::hidden_block_ranges() const
-{
-    std::vector<std::pair<std::size_t, std::size_t>> out;
-    for (const auto& r : state_->dropCollisionRanges) {
-        if (!r.active) out.emplace_back(r.first, r.end);
-    }
-    return out;
-}
-std::vector<std::pair<std::size_t, std::size_t>> DrillRound::hidden_projectile_block_ranges() const
-{
-    std::vector<std::pair<std::size_t, std::size_t>> out;
-    for (const auto& r : state_->dropProjectileRanges) {
-        if (!r.active) out.emplace_back(r.first, r.end);
-    }
-    return out;
-}
-std::span<const DrillBot> DrillRound::bots() const { return state_->views; }
-std::span<const DrillSpawn> DrillRound::spawns() const { return state_->spawns; }
-std::span<const DrillEnemyShot> DrillRound::enemy_shots() const { return state_->enemyShots; }
-double DrillRound::health() const { return state_->health; }
-std::optional<double> DrillRound::armor() const
-{
-    return state_->armorMax > 0 ? std::optional(state_->armor) : std::nullopt;
-}
 double DrillRound::armor_max() const { return state_->armorMax; }
 bool DrillRound::buy_armor(std::string_view kind) { return state_->buy_armor(kind); }
 std::string_view DrillRound::armor_kind() const { return state_->armorKind; }
-std::span<const PelletResult> DrillRound::pellets() const { return state_->resolved.pellets; }
-std::span<const DrillHit> DrillRound::hits() const { return state_->hits; }
-std::span<const DrillMeleeHit> DrillRound::melee_hits() const { return state_->meleeHits; }
 std::optional<DrillRound::RopeHint> DrillRound::rope_hint() const { return state_->rope_hint(); }
-std::span<const DrillFlash> DrillRound::flashes() const { return state_->flashes; }
-std::span<const DrillFlashThrow> DrillRound::flash_throws() const { return state_->flashThrows; }
-const DrillBlind& DrillRound::blind() const { return state_->blind; }
-bool DrillRound::nearsight() const { return state_->nearsight; }
 const FlashRules& DrillRound::flash_rules() const { return state_->tuning.flash; }
 const AbilityView& DrillRound::abilities() const { return state_->abilityView; }
 const AbilityState& DrillRound::ability_state() const { return state_->ability; }
@@ -4193,39 +4437,48 @@ std::span<const AbilityEvent> DrillRound::ability_events() const
 {
     return state_->abilityEvents;
 }
+const DrillResult& DrillRound::result() const
+{
+    return state_->netTicks && !state_->result.complete ? state_->shownResult : state_->result;
+}
+int DrillRound::net_ticks() const { return state_->netTicks; }
+std::span<const DrillBot> DrillRound::bots() const { return state_->netTicks ? state_->shown().bots : state_->views; }
+std::span<const DrillSpawn> DrillRound::spawns() const { return state_->netTicks ? state_->shown().spawns : state_->spawns; }
+std::span<const DrillEnemyShot> DrillRound::enemy_shots() const { return state_->netTicks ? state_->shown().enemyShots : state_->enemyShots; }
+std::span<const DrillHit> DrillRound::hits() const { return state_->netTicks ? state_->shown().hits : state_->hits; }
+std::span<const DrillMeleeHit> DrillRound::melee_hits() const { return state_->netTicks ? state_->shown().meleeHits : state_->meleeHits; }
+std::span<const DrillBotSound> DrillRound::bot_sounds() const { return state_->netTicks ? state_->shown().sounds : state_->botSounds; }
+std::span<const DrillFlash> DrillRound::flashes() const { return state_->netTicks ? state_->shown().flashes : state_->flashes; }
+std::span<const DrillFlashThrow> DrillRound::flash_throws() const { return state_->netTicks ? state_->shown().flashThrows : state_->flashThrows; }
+const DrillBlind& DrillRound::blind() const { return state_->netTicks ? state_->shown().blind : state_->blind; }
+bool DrillRound::nearsight() const { return state_->netTicks ? state_->shown().nearsight : state_->nearsight; }
+double DrillRound::health() const { return state_->netTicks ? state_->shown().health : state_->health; }
+std::optional<double> DrillRound::armor() const
+{
+    if (state_->armorMax <= 0) return std::nullopt;
+    return state_->netTicks ? state_->shown().armor : state_->armor;
+}
+std::span<const PelletResult> DrillRound::pellets() const { return state_->netTicks ? state_->localPellets : state_->resolved.pellets; }
+std::span<const PelletResult> DrillRound::confirmed_pellets() const
+{
+    if (!state_->netTicks) return {};
+    return state_->shown().pellets;
+}
+std::optional<DrillRound::TrackOn> DrillRound::track_on() const { return state_->netTicks ? state_->shown().trackOn : state_->trackOn; }
+std::optional<DrillWaves> DrillRound::wave_state() const { return state_->netTicks ? state_->shown().waves : state_->wave_state(); }
+std::optional<DrillHoldDot> DrillRound::hold_dot() const { return state_->netTicks ? state_->shown().holdDot : state_->hold_dot(); }
+std::optional<DrillIsoDuel> DrillRound::iso_duel() const { return state_->netTicks ? state_->shown().isoDuel : state_->iso_duel(); }
+std::optional<DrillRazeIntercept> DrillRound::raze_intercept() const { return state_->netTicks ? state_->shown().raze : state_->raze_intercept(); }
+DrillRazeFx DrillRound::raze_intercept_fx() const { return state_->netTicks ? state_->shown().razeFx : state_->raze_intercept_fx(); }
+std::vector<Vec3> DrillRound::copycat_rockets() const { return state_->netTicks ? state_->shown().rockets : state_->copycat_rockets(); }
+std::vector<Vec3> DrillRound::intercept_satchels() const { return state_->netTicks ? state_->shown().satchels : state_->intercept_satchels(); }
+std::vector<std::pair<Vec3, std::int64_t>> DrillRound::copycat_booms() const { return state_->netTicks ? state_->shown().booms : state_->copycat_booms(); }
+std::vector<std::pair<std::size_t, std::size_t>> DrillRound::hidden_block_ranges() const { return state_->netTicks ? state_->shown().hidden : state_->hidden_block_ranges(); }
+std::vector<std::pair<std::size_t, std::size_t>> DrillRound::hidden_projectile_block_ranges() const { return state_->netTicks ? state_->shown().hiddenProjectile : state_->hidden_projectile_block_ranges(); }
 void DrillRound::coast(const DrillInput& input) { (void)input; }
-std::span<const DrillBotSound> DrillRound::bot_sounds() const { return state_->botSounds; }
 std::vector<DrillRound::CopycatSmoke> DrillRound::copycat_smokes() const
 {
     return {};
-}
-DrillRazeFx DrillRound::raze_intercept_fx() const
-{
-    DrillRazeFx out;
-    if (state_->razeIntercept && state_->razeIntercept->active) {
-        const auto& s = *state_->razeIntercept;
-        out.actorId = s.actorId;
-        out.attempt = s.attempt;
-        for (std::size_t i = 0; i < s.packs.size(); ++i) {
-            const auto& p = s.packs[i];
-            if (p.thrown && !p.done) {
-                out.satchels.push_back({p.pos, static_cast<std::uint32_t>(i), s.now >= p.stickT + 1.5, s.now >= p.stickT});
-            }
-        }
-        // raze-satchel-fx-v1 (raze-intercept-display.mjs: vfx.satchelBoom; armed = boomT-stickT >= 1.5).
-        for (const auto& p : s.packs) {
-            if (p.done && p.boomTick >= 0) {
-                out.satchelBooms.push_back({p.to, p.boomTick, p.boomT - p.stickT >= 1.5});
-            }
-        }
-        if (s.rocketActive) {
-            out.rocket = DrillRazeFx::Rocket{s.rocketPos, s.rocketDir, s.rocketBorn};
-        }
-        if (s.boomPos && s.boomTick >= 0) {
-            out.rocketBoom = DrillRazeFx::Boom{*s.boomPos, s.boomTick, false};
-        }
-    }
-    return out;
 }
 
 }
