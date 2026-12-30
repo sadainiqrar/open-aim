@@ -636,12 +636,10 @@ TEST_CASE("Ping lets a shot land just after the player reaches cover")
 TEST_CASE("Ping ends a cleared round when the kill is presented")
 {
     auto file = ping_drill(60);
-    CrossBehavior stay; // Counts as spent when killed, so one kill clears the drill.
-    stay.waypoints = {{0, 0, -10}, {0, 0, -10}};
-    stay.speed = 5;
-    stay.interval = {0, 0};
-    stay.respawn = false;
-    file.doc.actors[0].behaviors.push_back({BehaviorKind::cross, stay});
+    RespawnBehavior never; // One kill clears the drill.
+    never.delay = {0, 0};
+    never.mode = "never";
+    file.doc.actors[0].behaviors.push_back({BehaviorKind::respawn, never});
     file.doc.actors[0].health = 1;
     PingRound game(file);
     DrillInput input;
