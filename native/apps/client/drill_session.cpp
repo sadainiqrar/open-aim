@@ -565,6 +565,37 @@ void DrillShotEffects::add_knife_mark(Vec3 point, Vec3 normal, bool heavy, doubl
     decals_.push_back(decal);
 }
 
+void DrillShotEffects::spawn_hit(const ShotImpact& hit, const Vec3& direction,
+                                 std::span<const DrillBot> bots, double seconds)
+{
+    if (!hit.actor || !hit.zone) {
+        return;
+    }
+    bool human = false;
+    if (!bots.empty()) {
+        const auto bot = std::ranges::find(bots, *hit.actor, &DrillBot::id);
+        if (bot != bots.end() && bot->body) {
+            human = bot->body->shape == BodyShape::humanoid;
+            // dot-no-fx-v1: OkAdunfX.js __aimIsGridTargetActor: dots (sphere targets) get no
+            // blood or hit burst.
+            if (bot->body->shape == BodyShape::sphere) return;
+        }
+    }
+    note_hurt(*hit.actor, *hit.zone, direction, seconds);
+    confirm_hit(hit.point, *hit.zone, direction, human, seconds, *hit.actor);
+}
+
+void DrillShotEffects::confirm(std::span<const PelletResult> pellets,
+                               std::span<const DrillBot> bots, double seconds)
+{
+    for (const auto& pellet : pellets) {
+        if (pellet.first) spawn_hit(*pellet.first, pellet.direction, bots, seconds);
+        for (const auto& impact : pellet.additional) {
+            spawn_hit(impact, pellet.direction, bots, seconds);
+        }
+    }
+}
+
 void DrillShotEffects::add(std::span<const PelletResult> pellets, ViewAngles aim, double seconds,
                            bool predicted, std::span<const DrillBot> bots,
                            std::string_view weapon, std::string_view skin, std::uint32_t shot_id,
@@ -574,23 +605,6 @@ void DrillShotEffects::add(std::span<const PelletResult> pellets, ViewAngles aim
     const auto view = av::map_forward(float(aim.yaw), float(aim.pitch));
     const Vec3 forward{view[0], view[1], view[2]};
     const auto up = glm::cross(right, forward);
-    const auto spawn_hit = [&](const ShotImpact& hit, const Vec3& direction) {
-        if (!hit.actor || !hit.zone) {
-            return;
-        }
-        bool human = false;
-        if (!bots.empty()) {
-            const auto bot = std::ranges::find(bots, *hit.actor, &DrillBot::id);
-            if (bot != bots.end() && bot->body) {
-                human = bot->body->shape == BodyShape::humanoid;
-                // dot-no-fx-v1: OkAdunfX.js __aimIsGridTargetActor: dots (sphere targets) get no
-                // blood or hit burst.
-                if (bot->body->shape == BodyShape::sphere) return;
-            }
-        }
-        note_hurt(*hit.actor, *hit.zone, direction, seconds);
-        confirm_hit(hit.point, *hit.zone, direction, human, seconds, *hit.actor);
-    };
     const bool is_bladestorm = weapon == "bladestorm";
     const bool is_tour = weapon == "tourdeforce";
     const bool draw_tracer = !pellets.empty() &&
@@ -669,11 +683,11 @@ void DrillShotEffects::add(std::span<const PelletResult> pellets, ViewAngles aim
                                                                          : std::nullopt);
         }
         if (!predicted && pellet.first) {
-            spawn_hit(*pellet.first, pellet.direction);
+            spawn_hit(*pellet.first, pellet.direction, bots, seconds);
         }
         if (!predicted) {
             for (const auto& impact : pellet.additional) {
-                spawn_hit(impact, pellet.direction);
+                spawn_hit(impact, pellet.direction, bots, seconds);
             }
         }
     }
@@ -1710,6 +1724,8 @@ void DrillSession::advance(double elapsed, DrillAudio* audio)
                                   ? std::string_view{tracer_skins_[loadout_.active()]} : std::string_view{},
                               0, av.bladeBurst, av.bladeThrowIndex);
         }
+        // net-ping-v1: with simulated ping pellets() names no bot; the blood waits for the server.
+        shot_effects_.confirm(round_.confirmed_pellets(), round_.bots(), fx_time());
         // melee-hits-v1: OkAdunfX.js melee-feedback-v1: blood at the knife point on a bot,
         // knife mark + surface sound on a wall (the body hit sound comes from round_.hits()).
         for (const auto& melee : round_.melee_hits()) {

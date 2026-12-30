@@ -309,6 +309,9 @@ public:
              bool predicted = false, std::span<const av::sim::DrillBot> bots = {},
              std::string_view weapon = {}, std::string_view skin = {},
              std::uint32_t shot_id = 0, bool blade_burst = false, int blade_throw_index = 1);
+    // net-ping-v1: blood and flinches for hits the server confirmed after the shot was drawn.
+    void confirm(std::span<const av::sim::PelletResult>, std::span<const av::sim::DrillBot> bots,
+                 double seconds);
     void add_remote(const av::sim::PelletResult&, double seconds, std::uint32_t shooter = 0);
     void confirm_hit(av::sim::Vec3 point, bool headshot, double seconds);
     void confirm_hit(av::sim::Vec3 point, av::sim::HitZone zone,
@@ -327,6 +330,8 @@ public:
     [[nodiscard]] std::uint64_t clear_epoch() const { return clear_epoch_; }
 
 private:
+    void spawn_hit(const av::sim::ShotImpact&, const av::sim::Vec3& direction,
+                   std::span<const av::sim::DrillBot> bots, double seconds);
     void sync_bursts();
     bool tracer_selected(bool enemy, std::string key, std::optional<std::uint32_t> seed = {});
     void add_tracer(DrillTracer);
@@ -450,7 +455,7 @@ public:
     void jett_neon_hands(av::ViewmodelInput& model, double seconds, double speed, bool grounded) const;
     [[nodiscard]] av::CrosshairInput crosshair(unsigned height) const;
     [[nodiscard]] SessionPresentation presentation() const;
-    [[nodiscard]] bool fired() const { return result().shots != previous_shots_; }
+    [[nodiscard]] bool fired() const { return result().shots > previous_shots_; }
     [[nodiscard]] bool hit_feedback() const { return hit_feedback_ > 0; }
     [[nodiscard]] bool track_enemy_outline() const { return round_.track_enemy_outline(); }
     // bot-tracking-v1: no-gun tracking drill (rules.trackNoFire): no viewmodel, no ADS, and the
