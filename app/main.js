@@ -128,6 +128,7 @@ const FRAME_METER_JS = fs.readFileSync(path.join(__dirname, "frame-meter.js"), "
 const AGENT_PICKER_JS = fs.readFileSync(path.join(__dirname, "agent-picker.js"), "utf-8");
 // Settings › General › Mouse: "2x zoom (toggle scope)" choice (second click or 2x key only).
 const SCOPE_ZOOM_SETTING_JS = fs.readFileSync(path.join(__dirname, "scope-zoom-setting.js"), "utf-8");
+const PING_SETTING_JS = fs.readFileSync(path.join(__dirname, "ping-setting.js"), "utf-8"); // net-ping-v1
 const NATIVE_VIDEO_SETTING_JS = fs.readFileSync(path.join(__dirname, "native-video-setting.js"), "utf-8"); // native-video-v1
 const AUTO_EQUIP_SETTING_JS = fs.readFileSync(path.join(__dirname, "auto-equip-setting.js"), "utf-8"); // auto-equip-v1
 const AUDIO_MIX_JS = fs.readFileSync(path.join(__dirname, "audio-mix.js"), "utf-8"); // audio-mix-v1
@@ -304,6 +305,7 @@ const UI_SCRIPTS = [
   ["PLAYLIST", PLAYLIST_JS],
   ["AGENT PICKER", AGENT_PICKER_JS],
   ["SCOPE ZOOM SETTING", SCOPE_ZOOM_SETTING_JS],
+  ["PING SETTING", PING_SETTING_JS],
   ["NATIVE VIDEO SETTING", NATIVE_VIDEO_SETTING_JS],
   ["AUTO EQUIP SETTING", AUTO_EQUIP_SETTING_JS],
   ["DISCORD STATUS SETTING", DISCORD_STATUS_SETTING_JS],
@@ -1779,6 +1781,8 @@ ipcMain.handle("aim:workshop:submitScore", async (_event, code, round, played) =
   code = String(code).toLowerCase();
   // run-replay-v1: a watched run is someone else's round played back; it never goes on the board.
   if (played?.engine === "native" && nativeRoundApi?.watching()) return { ok: false, notSent: true, watched: true, reason: "that was a replay" };
+  // net-ping-v1: the ping the round was loaded with, not the setting now.
+  if (played?.engine === "native" && nativeRoundApi?.pingOf(code)) return { ok: false, notSent: true, reason: "simulated ping was on" };
   // score-gate-v1: a round of a changed drill never goes on the leaderboard (what was served, plus the picks now).
   const changed = [...new Set([...(servedChanges.get(code) || []), ...drillChanges(code, null).filter((r) => r !== "enemy rank was changed")])];
   if (changed.length) return { ok: false, notSent: true, reason: changed[0] };

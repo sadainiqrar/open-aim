@@ -34,6 +34,7 @@ function fakeNative(t, platform) {
     child_process: { spawn: spawn('win32') },
     './mac-engine': { createServer, available: () => true, spawnEngine: spawn('wine') },
     './custom-skins.js': { current: () => ({ env: {} }) },
+    './net-ping.cjs': require('../app/net-ping.cjs'),
   };
   const module = { exports: {} };
   vm.runInNewContext(source, {
@@ -41,7 +42,7 @@ function fakeNative(t, platform) {
     process: { platform, pid: 123, env: { AIM_NATIVE_EXE: process.execPath } },
   });
   const groups = [{ actors: ['bot1'], crouchable: true }, { actors: ['bot2'], keepLook: true }, null];
-  module.exports.register({
+  const api = module.exports.register({
     app, ipcMain: ipc, getWindow: () => win, appId: 'test',
     itemFor: () => null,
     shuffleFor: code => code === 'fixture' ? { agentCount: 9, crouch: 1, groups } : undefined,
@@ -52,6 +53,7 @@ function fakeNative(t, platform) {
     resume: storage => ipc.emit('aim:native:cmd', event, 'resume', storage),
     get last() { return sent.at(-1); },
     get backend() { return spawnedWith; },
+    ping: code => api.pingOf(code),
   };
 }
 
@@ -83,3 +85,13 @@ for (const platform of ['win32', 'darwin']) {
     assert.equal(host.last.storage['aim-agent'], 'chamber');
   });
 }
+
+test('Simulated ping comes from the player, never from the drill', async t => {
+  const host = fakeNative(t, 'win32');
+  await host.load({ actors: [], rules: {} }, { 'aim-net-ping-v1': '60' });
+  assert.equal(host.last.drill.scene.doc.rules.netPing, 60);
+  assert.equal(host.ping('fixture'), 60);
+  await host.load({ actors: [], rules: { netPing: 120 } }, {});
+  assert.equal('netPing' in host.last.drill.scene.doc.rules, false);
+  assert.equal(host.ping('fixture'), 0);
+});

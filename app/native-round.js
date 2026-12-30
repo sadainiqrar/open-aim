@@ -6,6 +6,7 @@ const fs = require("fs");
 const net = require("net");
 const path = require("path");
 const { spawn } = require("child_process");
+const { readPing } = require("./net-ping.cjs"); // net-ping-v1
 const mac = process.platform === "darwin" ? require("./mac-engine") : null; // mac-engine-v1: the same engine, through Wine
 
 // native-push is the native test bench since 10 Dec (patch-1, offline only); its assets-local
@@ -26,6 +27,7 @@ function register({ app, ipcMain, getWindow, itemFor, shuffleFor, appId }) {
   // odd-pcs-v1 (19 Dec 2026): the install folder can be read-only, so the engine's log and error text go here.
   const LOG_DIR = path.join(app.getPath("userData"), "engine-logs");
   const lastRuns = new Map(); // share code -> { file, at }
+  const roundPings = new Map(); // net-ping-v1: share code -> ping of the last loaded round
   let pendingWatch = null, watching = null; // { code, file, agent }
   function keepRun(file) {
     const code = /run-([a-f0-9]{16})-\d+\.json$/i.exec(file || "")?.[1]?.toLowerCase();
@@ -324,6 +326,11 @@ function register({ app, ipcMain, getWindow, itemFor, shuffleFor, appId }) {
     if (typeof mapId === "string" && MAPS.has(mapId)) item.mapId = mapId; else delete item.mapId;
     if (typeof item.parSeconds !== "number") delete item.parSeconds;
     if (typeof item.docBytes !== "number") delete item.docBytes;
+    // net-ping-v1: the player's own setting; a published drill cannot set it.
+    const ping = readPing(storage);
+    doc.rules = { ...(doc.rules || {}) };
+    if (ping) doc.rules.netPing = ping; else delete doc.rules.netPing;
+    roundPings.set(code.toLowerCase(), ping);
     const scene = { authorNickname: "", authorUid: "", blockCount: Array.isArray(doc.blocks) ? doc.blocks.length : 0, description: "", doc };
     lockedAgent = LOCK_AGENTS.has(doc.rules?.lockAgent) ? doc.rules.lockAgent : null;
     let settings = withLock(settingsOf(storage));
@@ -405,6 +412,7 @@ function register({ app, ipcMain, getWindow, itemFor, shuffleFor, appId }) {
       if (engine && !inRound) stop("Collection changed");
     },
     runDir: RUN_DIR,
+    pingOf: (code) => roundPings.get(String(code).toLowerCase()) || 0,
     lastRun: (code) => { const r = lastRuns.get(code); return r && Date.now() - r.at < 15 * 60000 ? r.file : null; },
     watch: (w) => { pendingWatch = { ...w, at: Date.now() }; },
     watching: () => watching,
