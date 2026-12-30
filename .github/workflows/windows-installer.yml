@@ -28,8 +28,8 @@ jobs:
       contents: write
     env:
       SIGNPATH_ORGANIZATION: 63358243-5764-4c28-95a5-6d115cfff702
-      # Only unsigned native-next playtests use the published upstream game files.
-      UPSTREAM_PLAYTEST: ${{ github.repository == 'yamixdev/open-aim' && github.ref == 'refs/heads/yamixdev/native-next' && inputs.signing == 'none' && !inputs.draft }}
+      # Only unsigned fork playtests use the published upstream game files.
+      UPSTREAM_PLAYTEST: ${{ ((github.repository == 'yamixdev/open-aim' && github.ref == 'refs/heads/yamixdev/native-next') || (github.repository == 'sadainiqrar/open-aim' && github.ref == 'refs/heads/feat/simulated-ping')) && inputs.signing == 'none' && !inputs.draft }}
     defaults:
       run:
         working-directory: app
